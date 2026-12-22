@@ -1,0 +1,473 @@
+{
+  "name": "Alder & Loom: Smart Lead Intake, AI Summary, CRM & Follow-Up",
+  "nodes": [
+    {
+      "id": "note-setup-overview",
+      "name": "Sticky Note: Setup & Credentials",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 40],
+      "parameters": {
+        "width": 520,
+        "height": 240,
+        "color": 4,
+        "content": "## Setup Checklist (Zero Hardcoded Secrets)\nCreate these 5 credentials in n8n UI, then attach each to its node:\n1. **Header Auth** (`httpHeaderAuth`): header `X-Webhook-Secret` matching `N8N_WEBHOOK_SECRET`\n2. **OpenAI API** (`openAiApi`): used by `AI Enrich & Summarize`\n3. **Google Sheets OAuth2** (`googleSheetsOAuth2Api`): target CRM spreadsheet\n4. **Gmail OAuth2** (`gmailOAuth2`): client auto-reply sender\n5. **Slack API** (`slackApi`): owner alerts + ops failure alerts\n\nAlso set a **Workflow-Level Error Workflow** in n8n Workflow Settings to catch timeouts or unhandled failures."
+      }
+    },
+    {
+      "id": "note-fast-ack",
+      "name": "Sticky Note: Fast-Ack Architecture",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [720, 40],
+      "parameters": {
+        "width": 520,
+        "height": 240,
+        "color": 5,
+        "content": "## Fast-Ack Pattern (Prevents Caller Timeouts)\n1. Incoming POST body from Next.js `/api/leads` is validated synchronously.\n2. Invalid payloads immediately return **HTTP 400** with structured field errors.\n3. Valid payloads immediately return **HTTP 202 Accepted** (< 100ms) so the web form never blocks on slow LLM, Sheets, Gmail, or Slack calls.\n4. All 4 downstream nodes use `retryOnFail` (3 attempts, 5000ms wait) and route permanent errors (`output 1`) to `Alert Ops on Failure`."
+      }
+    },
+    {
+      "id": "node-webhook-trigger",
+      "name": "Lead Intake Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [180, 360],
+      "webhookId": "smart-lead-intake-v1",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "smart-lead-intake",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_HEADER_AUTH_CREDENTIAL_ID",
+          "name": "Smart Lead Webhook Secret (Header Auth)"
+        }
+      }
+    },
+    {
+      "id": "node-validate-payload",
+      "name": "Validate Lead Payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [420, 360],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "assign-validation",
+              "name": "validation",
+              "type": "object",
+              "value": "={{ (() => {\n  // Validate canonical payload sent by Next.js /api/leads or external forms\n  const body = $('Lead Intake Webhook').item.json.body || {};\n  const contact = body.contact || {};\n  const project = body.project || {};\n  const errors = [];\n\n  if (typeof contact.fullName !== 'string' || contact.fullName.trim().length < 2) {\n    errors.push('contact.fullName must be at least 2 characters');\n  }\n  if (typeof contact.email !== 'string' || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(contact.email.trim())) {\n    errors.push('contact.email must be a valid email address');\n  }\n  if (typeof contact.company !== 'string' || contact.company.trim().length < 2) {\n    errors.push('contact.company must be at least 2 characters');\n  }\n  if (typeof project.projectType !== 'string' || !project.projectType.trim()) {\n    errors.push('project.projectType is required');\n  }\n  if (typeof project.budgetRange !== 'string' || !project.budgetRange.trim()) {\n    errors.push('project.budgetRange is required');\n  }\n  if (typeof project.timeline !== 'string' || !project.timeline.trim()) {\n    errors.push('project.timeline is required');\n  }\n  if (typeof project.projectBrief !== 'string' || project.projectBrief.trim().length < 15) {\n    errors.push('project.projectBrief must be at least 15 characters');\n  }\n\n  return {\n    valid: errors.length === 0,\n    errors,\n    receivedAt: DateTime.now().toISO()\n  };\n})() }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-if-valid",
+      "name": "Is Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [660, 360],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-is-valid",
+              "leftValue": "={{ $('Validate Lead Payload').item.json.validation.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-respond-400",
+      "name": "Respond 400 Invalid Input",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 560],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {\n  \"error\": \"validation_error\",\n  \"message\": \"Lead payload failed schema validation.\",\n  \"details\": $('Validate Lead Payload').item.json.validation.errors\n} }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    },
+    {
+      "id": "node-respond-202",
+      "name": "Respond 202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 340],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {\n  \"status\": \"accepted\",\n  \"leadId\": $('Lead Intake Webhook').item.json.body.leadId || ('n8n_' + $execution.id),\n  \"receivedAt\": $('Validate Lead Payload').item.json.validation.receivedAt\n} }}",
+        "options": {
+          "responseCode": 202
+        }
+      }
+    },
+    {
+      "id": "node-ai-enrich",
+      "name": "AI Enrich & Summarize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1180, 340],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  \"model\": \"gpt-4o-mini\",\n  \"response_format\": { \"type\": \"json_object\" },\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"Summarize this commercial interior lead and write a concise, direct client reply without buzzwords or em dashes. Return JSON keys: summary, clientSubject, clientReply.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": $('Lead Intake Webhook').item.json.body.toJsonString()\n    }\n  ]\n} }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI API Credential"
+        }
+      }
+    },
+    {
+      "id": "node-google-sheets",
+      "name": "Append Lead to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1440, 340],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Leads"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "leadId": "={{ $('Lead Intake Webhook').item.json.body.leadId || ('n8n_' + $execution.id) }}",
+            "capturedAt": "={{ DateTime.now().toISO() }}",
+            "fullName": "={{ $('Lead Intake Webhook').item.json.body.contact.fullName }}",
+            "email": "={{ $('Lead Intake Webhook').item.json.body.contact.email }}",
+            "company": "={{ $('Lead Intake Webhook').item.json.body.contact.company }}",
+            "projectType": "={{ $('Lead Intake Webhook').item.json.body.project.projectType }}",
+            "budgetRange": "={{ $('Lead Intake Webhook').item.json.body.project.budgetRange }}",
+            "timeline": "={{ $('Lead Intake Webhook').item.json.body.project.timeline }}",
+            "score": "={{ $('Lead Intake Webhook').item.json.body.classification?.score ?? 0 }}",
+            "tier": "={{ $('Lead Intake Webhook').item.json.body.classification?.tier ?? 'Warm' }}",
+            "summary": "={{ (() => {\n  // Prefer LLM summary when returned; fall back to precomputed web summary\n  try {\n    const raw = $('AI Enrich & Summarize').item.json.choices?.[0]?.message?.content;\n    const parsed = raw ? JSON.parse(raw) : null;\n    return parsed?.summary || $('Lead Intake Webhook').item.json.body.classification?.summary || '';\n  } catch {\n    return $('Lead Intake Webhook').item.json.body.classification?.summary || '';\n  }\n})() }}"
+          }
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets OAuth2 Credential"
+        }
+      }
+    },
+    {
+      "id": "node-if-real-email",
+      "name": "Is Real Contact Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1680, 340],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-not-demo-preset",
+              "leftValue": "={{ (() => {\n  const body = $('Lead Intake Webhook').item.json.body || {};\n  const email = String(body.contact?.email || '').trim().toLowerCase();\n  return !body.isDemoPreset && !email.endsWith('.example');\n})() }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-gmail-reply",
+      "name": "Send Client Follow-Up Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1940, 260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $('Lead Intake Webhook').item.json.body.contact.email }}",
+        "subject": "={{ (() => {\n  try {\n    const raw = $('AI Enrich & Summarize').item.json.choices?.[0]?.message?.content;\n    const parsed = raw ? JSON.parse(raw) : null;\n    return parsed?.clientSubject || $('Lead Intake Webhook').item.json.body.drafts?.clientReplySubject || 'Consultation received: Alder & Loom';\n  } catch {\n    return $('Lead Intake Webhook').item.json.body.drafts?.clientReplySubject || 'Consultation received: Alder & Loom';\n  }\n})() }}",
+        "emailType": "text",
+        "message": "={{ (() => {\n  try {\n    const raw = $('AI Enrich & Summarize').item.json.choices?.[0]?.message?.content;\n    const parsed = raw ? JSON.parse(raw) : null;\n    return parsed?.clientReply || $('Lead Intake Webhook').item.json.body.drafts?.clientReplyBody || 'Thank you for your inquiry. Our studio team will follow up shortly.';\n  } catch {\n    return $('Lead Intake Webhook').item.json.body.drafts?.clientReplyBody || 'Thank you for your inquiry. Our studio team will follow up shortly.';\n  }\n})() }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_WITH_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2 Credential"
+        }
+      }
+    },
+    {
+      "id": "node-slack-owner",
+      "name": "Notify Business Owner",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [2220, 340],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "#new-leads"
+        },
+        "text": "={{ (() => {\n  const body = $('Lead Intake Webhook').item.json.body;\n  const tier = (body.classification?.tier || 'Warm').toUpperCase();\n  const score = body.classification?.score ?? 0;\n  let summary = body.classification?.summary || '';\n  try {\n    const raw = $('AI Enrich & Summarize').item.json.choices?.[0]?.message?.content;\n    const parsed = raw ? JSON.parse(raw) : null;\n    if (parsed?.summary) summary = parsed.summary;\n  } catch {}\n  return '[' + tier + ' LEAD | ' + score + '/100] ' + body.contact.company + '\\nContact: ' + body.contact.fullName + ' (' + body.contact.email + ')\\nProject: ' + body.project.projectType + ' | Budget: ' + body.project.budgetRange + ' | Timing: ' + body.project.timeline + '\\nSLA: ' + (body.classification?.recommendedSla || 'Review today') + '\\nSummary: ' + summary;\n})() }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack API Credential"
+        }
+      }
+    },
+    {
+      "id": "node-slack-ops-error",
+      "name": "Alert Ops on Failure",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1940, 620],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "#automation-alerts"
+        },
+        "text": "={{ (() => {\n  const err = $json.error;\n  const nodeName = (err && typeof err === 'object' ? err.node?.name : null) || $json.error?.node?.name || 'unknown node';\n  const errMsg = typeof err === 'string' ? err : (err?.message || $json.message || 'Check n8n execution logs');\n  return 'Lead workflow error on execution ' + $execution.id + ' | Node: ' + nodeName + ' | Lead: ' + ($('Lead Intake Webhook').item.json.body.leadId || 'unknown') + ' at ' + DateTime.now().toISO() + '. Error: ' + errMsg;\n})() }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack API Credential"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Lead Intake Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Lead Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Lead Payload": {
+      "main": [
+        [
+          {
+            "node": "Is Payload Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Payload Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond 202 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 400 Invalid Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 202 Accepted": {
+      "main": [
+        [
+          {
+            "node": "AI Enrich & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Enrich & Summarize": {
+      "main": [
+        [
+          {
+            "node": "Append Lead to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Ops on Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Lead to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Is Real Contact Email?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Ops on Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Real Contact Email?": {
+      "main": [
+        [
+          {
+            "node": "Send Client Follow-Up Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Business Owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Client Follow-Up Email": {
+      "main": [
+        [
+          {
+            "node": "Notify Business Owner",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Ops on Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Business Owner": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Alert Ops on Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
